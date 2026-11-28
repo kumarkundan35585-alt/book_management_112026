@@ -1,46 +1,56 @@
-import pytest
+from pathlib import Path
 import sys
-import os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+import pytest
 
-from app import app as flask_app, get_db_connection, init_db
+SERVER_DIR = str(Path(__file__).resolve().parents[2])
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
 
-@pytest.fixture(scope="session")
-def app():
-    # Provide the Flask app for testing
+import app as app_module
+from app import app as flask_app, db, init_db
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_books.db"
+    monkeypatch.setattr(app_module, "DB_PATH", str(db_file))
+    flask_app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_file}"
+    flask_app.config["TESTING"] = True
+
     init_db()
-    yield flask_app
 
-@pytest.fixture(scope="session")
-def client(app):
-    # Flask test client
-    return app.test_client()
+    with flask_app.test_client() as test_client:
+        yield test_client
 
-@pytest.fixture(scope="function")
-def db_connection():
-    """
-    Provides a DB connection for tests. Rollback any changes after each test.
-    """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    yield conn, cursor
-    conn.rollback()
-    cursor.close()
-    conn.close()
+    with flask_app.app_context():
+        db.session.remove()
+        db.drop_all()
 
-@pytest.fixture(scope="function")
-def create_sample_book(db_connection):
-    """
-    Fixture to create a sample book for testing update/delete/fetch.
-    Returns the inserted book id.
-    """
-    conn, cursor = db_connection
-    cursor.execute(
-        "INSERT INTO book (publisher, name, date, Cost, edition) VALUES (?, ?, ?, ?, ?)",
-        ("TestPub", "TestBook", "2025-01-01", 50.0, "2nd edition")
-    )
-    book_id = cursor.lastrowid
-    conn.commit()
-    yield book_id
-    cursor.execute("DELETE FROM book WHERE id=?", (book_id,))
-    conn.commit()
+
+@pytest.fixture
+def auth_headers(client):
+    res = client.post("/login", json={"username": "admin", "password": "admin123"})
+    assert res.status_code == 200
+    token = res.get_json()["token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def db_connection(client):
+    with flask_app.app_context():
+        yield db.session
+
+
+@pytest.fixture
+def create_sample_book(client, auth_headers):
+    payload = {
+        "publisher": "O'Reilly",
+        "name": "Sample Book",
+        "date": "2025-01-01",
+        "cost": 29.99,
+        "edition": "1st edition",
+        "genre": "Technology",
+    }
+    res = client.post("/create", json=payload, headers=auth_headers)
+    assert res.status_code == 201
+    return res.get_json()
